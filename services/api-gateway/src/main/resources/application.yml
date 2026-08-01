@@ -1,0 +1,172 @@
+server:
+  port: 8080
+spring:
+  application:
+    name: api-gateway
+    group: ecommerce-platform           # Spring Boot 3.5: application group for structured logs
+  data.redis:
+    host: ${REDIS_HOST:localhost}
+    port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+  # Spring Boot 3.5: virtual threads for reactive gateway (enable globally)
+  threads:
+    virtual:
+      enabled: true
+  cloud:
+    gateway:
+      discovery.locator:
+        enabled: true
+        lower-case-service-id: true
+      routes:
+        # ── Product Service (CQRS v2 endpoints) ─────────────────────────
+        - id: product-service-cqrs
+          uri: lb://product-service
+          predicates: [Path=/v2/products/**]
+          filters:
+            - name: RateLimiterFilter
+            - name: CircuitBreaker
+              args:
+                name: product-service
+                fallbackUri: forward:/fallback/product-service
+
+        # ── Product Service ──────────────────────────────────────────────
+        - id: product-service
+          uri: lb://product-service
+          predicates: [Path=/products/**]
+          filters:
+            - name: RateLimiterFilter
+            - name: Retry
+              args: {retries: 3, statuses: BAD_GATEWAY}
+            - name: CircuitBreaker
+              args:
+                name: product-service
+                fallbackUri: forward:/fallback/product-service
+
+        # ── Order Service ────────────────────────────────────────────────
+        - id: order-service
+          uri: lb://order-service
+          predicates: [Path=/orders/**]
+          filters:
+            - name: RateLimiterFilter
+            - name: CircuitBreaker
+              args:
+                name: order-service
+                fallbackUri: forward:/fallback/order-service
+
+        # ── User Service ─────────────────────────────────────────────────
+        - id: user-service
+          uri: lb://user-service
+          predicates: [Path=/users/**, /auth/**]
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: user-service
+                fallbackUri: forward:/fallback/user-service
+
+        # ── URL Shortener ────────────────────────────────────────────────
+        - id: url-shortener
+          uri: lb://url-shortener-service
+          predicates: [Path=/urls/**, /s/**]
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: url-shortener-service
+                fallbackUri: forward:/fallback/url-shortener-service
+
+        # ── Search Service ───────────────────────────────────────────────
+        - id: search-service
+          uri: lb://search-service
+          predicates: [Path=/search/**]
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: search-service
+                fallbackUri: forward:/fallback/search-service
+
+        # ── AI Service ───────────────────────────────────────────────────
+        - id: ai-service
+          uri: lb://ai-service
+          predicates: [Path=/ai/**]
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: ai-service
+                fallbackUri: forward:/fallback/ai-service
+
+        # ── Notification Service ─────────────────────────────────────────
+        - id: notification-service
+          uri: lb://notification-service
+          predicates: [Path=/notifications/**]
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: notification-service
+                fallbackUri: forward:/fallback/notification-service
+
+        # ── Payment Service ──────────────────────────────────────────────
+        - id: payment-service
+          uri: lb://payment-service
+          predicates: [Path=/payments/**]
+          filters:
+            - name: RateLimiterFilter
+            - name: CircuitBreaker
+              args:
+                name: payment-service
+                fallbackUri: forward:/fallback/payment-service
+  security:
+    oauth2.resourceserver.jwt:
+      jwk-set-uri: ${KEYCLOAK_URL:http://localhost:8180}/realms/${KEYCLOAK_REALM:ecommerce}/protocol/openid-connect/certs
+# ── OpenTelemetry ─────────────────────────────────────────────────────────────
+otel:
+  sdk.disabled: false
+  exporter.otlp:
+    endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318}
+
+# ── Resilience4j Circuit Breakers (Gateway level) ───────────────────────────
+# The gateway has per-route circuit breakers that open when downstream
+# services are unhealthy. When open, fallback responses are served immediately.
+resilience4j:
+  circuitbreaker:
+    configs:
+      gateway-default:
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s
+        permittedNumberOfCallsInHalfOpenState: 3
+        slowCallDurationThreshold: 3s
+        slowCallRateThreshold: 80
+        registerHealthIndicator: true
+    instances:
+      product-service:
+        baseConfig: gateway-default
+      order-service:
+        baseConfig: gateway-default
+        waitDurationInOpenState: 20s
+      payment-service:
+        baseConfig: gateway-default
+        waitDurationInOpenState: 30s
+      ai-service:
+        baseConfig: gateway-default
+        slowCallDurationThreshold: 15s  # AI calls are slower
+        waitDurationInOpenState: 30s
+      url-shortener-service:
+        baseConfig: gateway-default
+      search-service:
+        baseConfig: gateway-default
+      notification-service:
+        baseConfig: gateway-default
+
+eureka:
+  client.service-url.defaultZone: ${EUREKA_URL:http://localhost:8761}/eureka/
+  instance.prefer-ip-address: true
+management:
+  endpoints.web.exposure.include: health, prometheus, info
+  metrics.export.prometheus.enabled: true
+
+# ── Splunk HEC (prod profile log shipping) ───────────────────────────────────
+logging:
+  splunk:
+    url: ${SPLUNK_HEC_URL:http://localhost:8088}
+    token: ${SPLUNK_HEC_TOKEN:00000000-0000-0000-0000-000000000000}

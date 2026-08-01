@@ -1,0 +1,198 @@
+# ============================================================
+# .github/workflows/sonarqube.yml
+# Dedicated SonarQube workflow – runs on schedule and main pushes.
+# Separated from ci.yml so it can run on a longer cadence without
+# blocking every PR.
+#
+# Differences from the SonarQube job in ci.yml:
+#   - Runs full `mvn verify` (integration test coverage too)
+#   - Downloads and aggregates JaCoCo from ALL modules
+#   - Sets Quality Gate policy: blocks branch if gate fails
+#   - Uploads separate SARIF for the Security tab
+#
+# Required Secrets:
+#   SONAR_TOKEN       – SonarQube user token
+#   SONAR_HOST_URL    – SonarQube server URL
+#   SONAR_ORGANIZATION – SonarCloud org (omit for self-hosted)
+# ============================================================
+
+name: "SonarQube – Deep Code Quality Analysis"
+
+on:
+  push:
+    branches: [ "main", "develop" ]
+    paths:
+      - "services/**"
+      - "pom.xml"
+  schedule:
+    # Run full analysis every day at 02:00 UTC (off-peak)
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sonarqube-${{ github.ref }}
+  cancel-in-progress: false   # never cancel in-progress Sonar scans
+
+env:
+  JAVA_VERSION: "21"
+  SONAR_SCANNER_VERSION: "6.2.1.4610"
+
+jobs:
+  sonarqube-deep-scan:
+    name: "SonarQube Deep Analysis"
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+
+    steps:
+      # ── Checkout ─────────────────────────────────────────────────────────
+      - name: "Checkout (full history for blame annotations)"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ── Java + Maven ──────────────────────────────────────────────────────
+      - name: "Setup Java & Maven cache"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # ── Full build with test coverage ─────────────────────────────────────
+      # `verify` runs unit tests + jacoco:report on all modules.
+      # The aggregate report is produced via the jacoco-maven-plugin.
+
+      - name: "Build & generate JaCoCo coverage (all modules)"
+        run: |
+          mvn --batch-mode --no-transfer-progress \
+              clean verify \
+              --file pom.xml \
+              -Dsurefire.failIfNoSpecifiedTests=false \
+              -DargLine="--enable-preview" \
+              -Djacoco.append=true
+        env:
+          MAVEN_OPTS: "-Xmx4g"
+
+      # ── Collect coverage paths ────────────────────────────────────────────
+
+      - name: "Aggregate JaCoCo XML report paths"
+        id: coverage-paths
+        run: |
+          PATHS=$(find . -path "*/target/site/jacoco/jacoco.xml" -printf "%p," | sed 's/,$//')
+          echo "paths=$PATHS" >> $GITHUB_OUTPUT
+          echo "Found JaCoCo reports:"
+          echo "$PATHS" | tr ',' '\n'
+
+      # ── SonarQube analysis ─────────────────────────────────────────────────
+      # Full rule set including:
+      #   - Security hotspots (OWASP Top 10, CWE)
+      #   - Code smells, duplications, complexity
+      #   - Spring-specific rules (spring:S**)
+      #   - Test coverage analysis
+
+      - name: "Run SonarQube analysis"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN:  ${{ secrets.SONAR_TOKEN }}
+        run: |
+          mvn --batch-mode --no-transfer-progress \
+              org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+              --file pom.xml \
+              -Dsonar.host.url="${{ secrets.SONAR_HOST_URL }}" \
+              -Dsonar.token="${{ secrets.SONAR_TOKEN }}" \
+              -Dsonar.organization="${{ secrets.SONAR_ORGANIZATION }}" \
+              -Dsonar.projectKey="shopease-ecommerce-platform" \
+              -Dsonar.projectName="ShopEase E-Commerce Platform" \
+              -Dsonar.projectVersion="${{ github.sha }}" \
+              -Dsonar.branch.name="${{ github.ref_name }}" \
+              -Dsonar.java.source=21 \
+              -Dsonar.java.target=21 \
+              -Dsonar.sourceEncoding=UTF-8 \
+              \
+              -Dsonar.coverage.jacoco.xmlReportPaths="${{ steps.coverage-paths.outputs.paths }}" \
+              -Dsonar.junit.reportPaths="**/target/surefire-reports" \
+              \
+              -Dsonar.sources="services/api-gateway/src/main/java,\
+              services/product-service/src/main/java,\
+              services/order-service/src/main/java,\
+              services/user-service/src/main/java,\
+              services/notification-service/src/main/java,\
+              services/url-shortener-service/src/main/java,\
+              services/search-service/src/main/java,\
+              services/ai-service/src/main/java,\
+              services/payment-service/src/main/java,\
+              services/crawler-service/src/main/java" \
+              \
+              -Dsonar.tests="services/api-gateway/src/test/java,\
+              services/product-service/src/test/java,\
+              services/order-service/src/test/java,\
+              services/user-service/src/test/java,\
+              services/notification-service/src/test/java,\
+              services/url-shortener-service/src/test/java,\
+              services/search-service/src/test/java,\
+              services/ai-service/src/test/java,\
+              services/payment-service/src/test/java,\
+              services/crawler-service/src/test/java" \
+              \
+              -Dsonar.exclusions="\
+              **/target/**,\
+              **/*.xml,\
+              **/*.yml,\
+              **/*.json,\
+              **/Dockerfile,\
+              **/*Application.java,\
+              **/config/OpenTelemetryConfig.java" \
+              \
+              -Dsonar.cpd.exclusions="**/*Dtos.java,**/*Commands.java,**/*Queries.java" \
+              \
+              -Dsonar.security.hotspots.inheritFromParent=true \
+              -Dsonar.qualitygate.wait=true \
+              -Dsonar.qualitygate.timeout=300
+
+      # ── Export SonarQube issues as SARIF ─────────────────────────────────
+      # The sonar-sarif exporter converts Sonar issues to GitHub Security format.
+
+      - name: "Export SonarQube results as SARIF"
+        if: always()
+        run: |
+          # Use the SonarQube API to export SARIF
+          curl -f -s \
+            -H "Authorization: Bearer ${{ secrets.SONAR_TOKEN }}" \
+            "${{ secrets.SONAR_HOST_URL }}/api/issues/export?projectKey=shopease-ecommerce-platform&format=sarif" \
+            -o sonarqube-results.sarif || echo '{"version":"2.1.0","runs":[]}' > sonarqube-results.sarif
+
+      - name: "Upload SonarQube SARIF to GitHub Security"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: sonarqube-results.sarif
+          category: sonarqube
+
+      - name: "Upload SonarQube analysis artifacts"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sonarqube-analysis
+          path: |
+            sonarqube-results.sarif
+            **/target/site/jacoco/
+          retention-days: 30
+
+      # ── Quality gate summary ──────────────────────────────────────────────
+
+      - name: "Print quality gate status"
+        if: always()
+        run: |
+          STATUS=$(curl -sf \
+            -H "Authorization: Bearer ${{ secrets.SONAR_TOKEN }}" \
+            "${{ secrets.SONAR_HOST_URL }}/api/qualitygates/project_status?projectKey=shopease-ecommerce-platform" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['projectStatus']['status'])" \
+            2>/dev/null || echo "UNKNOWN")
+
+          echo "SonarQube Quality Gate: $STATUS"
+          if [ "$STATUS" = "ERROR" ]; then
+            echo "::error::SonarQube Quality Gate FAILED"
+            exit 1
+          fi

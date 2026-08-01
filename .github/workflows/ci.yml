@@ -1,0 +1,629 @@
+# ============================================================
+# .github/workflows/ci.yml
+# Main CI pipeline – runs on every push to main/develop
+# and on every pull request.
+#
+# Jobs:
+#   1. build-and-test     – compile, run JUnit 5 tests, JaCoCo coverage
+#   2. sonarqube-scan     – SAST + quality gate via SonarQube
+#   3. fortify-sast       – Fortify Static Code Analyzer (SAST)
+#   4. trivy-fs-scan      – filesystem vulnerability scan (deps + secrets)
+#   5. docker-build-scan  – build Docker images + Trivy container scan
+#   6. quality-gate       – final gate that blocks merge if any scan fails
+#
+# Required GitHub Secrets (Settings → Secrets and variables → Actions):
+#   SONAR_TOKEN          – SonarQube/SonarCloud user token
+#   SONAR_HOST_URL       – e.g. https://sonarcloud.io or self-hosted URL
+#   SONAR_ORGANIZATION   – SonarCloud org key (SonarCloud only)
+#   FORTIFY_TOKEN        – Fortify on Demand API token
+#   FORTIFY_TENANT       – Fortify on Demand tenant ID
+#   GHCR_TOKEN           – GitHub Container Registry PAT (packages:write)
+#   SLACK_WEBHOOK_URL    – (optional) Slack notifications on failure
+# ============================================================
+
+name: "CI – Build · Test · SonarQube · Fortify · Trivy"
+
+on:
+  push:
+    branches: [ "main", "develop", "release/**" ]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/ISSUE_TEMPLATE/**"
+  pull_request:
+    branches: [ "main", "develop" ]
+    types: [ opened, synchronize, reopened ]
+
+  # Allow manual trigger from GitHub UI
+  workflow_dispatch:
+    inputs:
+      skip_fortify:
+        description: "Skip Fortify SAST scan (speeds up debug runs)"
+        required: false
+        default: "false"
+        type: boolean
+      services:
+        description: "Comma-separated services to scan (empty = all)"
+        required: false
+        default: ""
+
+# Cancel in-progress runs for the same ref when new commits arrive
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: "21"
+  MAVEN_OPTS: "-Xmx3g -XX:+TieredCompilation"
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}/shopease
+
+# ============================================================
+# Job 1 – Build & Unit Tests
+# ============================================================
+jobs:
+  build-and-test:
+    name: "Build & Test (Java ${{ matrix.java-version }})"
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        java-version: [ "21" ]   # add "23" here to test future compatibility
+
+    permissions:
+      contents: read
+      checks: write       # publish test results
+
+    steps:
+      - name: "Checkout source"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history required for SonarQube blame
+
+      - name: "Setup Java & Maven cache"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: ${{ matrix.java-version }}
+
+      # ── Build ────────────────────────────────────────────────────────────
+
+      - name: "Build all modules (skip tests – separate step)"
+        run: |
+          mvn --batch-mode \
+              --no-transfer-progress \
+              compile \
+              --file pom.xml
+
+      # ── Unit tests + JaCoCo coverage ─────────────────────────────────────
+
+      - name: "Run unit tests (JUnit 5 + JaCoCo)"
+        run: |
+          mvn --batch-mode \
+              --no-transfer-progress \
+              test \
+              jacoco:report \
+              --file pom.xml \
+              -Dmaven.test.failure.ignore=false \
+              -Dsurefire.failIfNoSpecifiedTests=false
+
+      # ── Publish test results ──────────────────────────────────────────────
+
+      - name: "Publish JUnit test results"
+        uses: dorny/test-reporter@v1
+        if: always()   # run even when tests fail
+        with:
+          name: "JUnit 5 Results (Java ${{ matrix.java-version }})"
+          path: "**/target/surefire-reports/TEST-*.xml"
+          reporter: java-junit
+          fail-on-error: false
+
+      # ── Upload coverage + artifacts ───────────────────────────────────────
+
+      - name: "Upload JaCoCo XML reports (for SonarQube)"
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-reports-java${{ matrix.java-version }}
+          path: "**/target/site/jacoco/jacoco.xml"
+          retention-days: 7
+
+      - name: "Upload built JARs (for Fortify)"
+        uses: actions/upload-artifact@v4
+        with:
+          name: service-jars-java${{ matrix.java-version }}
+          path: "**/target/*.jar"
+          retention-days: 1
+
+      # ── Coverage gate ─────────────────────────────────────────────────────
+
+      - name: "Check minimum JaCoCo coverage (70%)"
+        run: |
+          mvn --batch-mode \
+              --no-transfer-progress \
+              verify \
+              -DskipTests \
+              --file pom.xml \
+              -Djacoco.haltOnFailure=true \
+              -Djacoco.minimum.coverage=0.70
+
+  # ============================================================
+  # Job 2 – SonarQube SAST + Code Quality
+  # ============================================================
+  sonarqube-scan:
+    name: "SonarQube – SAST & Quality Gate"
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    # Run on main/develop pushes and PRs; skip for forks (no access to secrets)
+    if: >
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+
+    permissions:
+      contents: read
+      pull-requests: write    # post PR decoration comments
+      security-events: write  # upload SARIF
+
+    steps:
+      - name: "Checkout source (full history)"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # SonarQube needs git history for new-code detection
+
+      - name: "Setup Java & Maven cache"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: "Download JaCoCo reports"
+        uses: actions/download-artifact@v4
+        with:
+          name: jacoco-reports-java${{ env.JAVA_VERSION }}
+
+      # ── Compile (test-compile to give Sonar full class tree) ────────────
+
+      - name: "Compile sources for SonarQube analysis"
+        run: |
+          mvn --batch-mode --no-transfer-progress \
+              test-compile \
+              --file pom.xml \
+              -DskipTests
+
+      # ── SonarQube analysis ────────────────────────────────────────────────
+      # sonar.sources         = all src/main/java directories
+      # sonar.tests           = all src/test/java directories
+      # sonar.coverage.reports= JaCoCo XML from each module
+      # sonar.java.source     = 21 (enables Java 21 rule set)
+      #
+      # PR decoration: Sonar posts inline comments on PRs automatically
+      # when sonar.pullrequest.* params are set.
+
+      - name: "Run SonarQube analysis"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN:  ${{ secrets.SONAR_TOKEN }}
+        run: |
+          mvn --batch-mode --no-transfer-progress \
+              org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+              --file pom.xml \
+              -Dsonar.host.url=${{ secrets.SONAR_HOST_URL }} \
+              -Dsonar.token=${{ secrets.SONAR_TOKEN }} \
+              -Dsonar.organization=${{ secrets.SONAR_ORGANIZATION }} \
+              -Dsonar.projectKey=shopease-ecommerce-platform \
+              -Dsonar.projectName="ShopEase E-Commerce Platform" \
+              -Dsonar.projectVersion=${{ github.sha }} \
+              -Dsonar.java.source=21 \
+              -Dsonar.java.target=21 \
+              -Dsonar.sourceEncoding=UTF-8 \
+              -Dsonar.coverage.jacoco.xmlReportPaths="**/target/site/jacoco/jacoco.xml" \
+              -Dsonar.junit.reportPaths="**/target/surefire-reports" \
+              -Dsonar.exclusions="**/target/**,**/*.xml,**/*.yml,**/*.json,**/Dockerfile" \
+              -Dsonar.test.exclusions="**/*Test.java,**/*Tests.java,**/*Spec.java" \
+              -Dsonar.issue.ignore.multicriteria=e1 \
+              -Dsonar.issue.ignore.multicriteria.e1.ruleKey="java:S2095" \
+              -Dsonar.issue.ignore.multicriteria.e1.resourceKey="**/*Repository.java" \
+              ${{ github.event_name == 'pull_request' &&
+                  format('-Dsonar.pullrequest.key={0} -Dsonar.pullrequest.branch={1} -Dsonar.pullrequest.base={2}',
+                    github.event.pull_request.number,
+                    github.head_ref,
+                    github.base_ref) || '' }} \
+              ${{ github.event_name != 'pull_request' &&
+                  format('-Dsonar.branch.name={0}', github.ref_name) || '' }}
+
+      # ── Wait for Quality Gate ─────────────────────────────────────────────
+
+      - name: "Check SonarQube Quality Gate"
+        uses: sonarsource/sonarqube-quality-gate-action@master
+        timeout-minutes: 5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  # ============================================================
+  # Job 3 – Fortify SAST (Static Application Security Testing)
+  # ============================================================
+  fortify-sast:
+    name: "Fortify – SAST Scan"
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    # Skip Fortify on PRs from forks and on manual skip
+    if: >
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.event.inputs.skip_fortify != 'true'
+
+    permissions:
+      contents: read
+      security-events: write   # upload SARIF to GitHub Security tab
+
+    steps:
+      - name: "Checkout source"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: "Setup Java & Maven cache"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # ── Fortify on Demand (FoD) scan ─────────────────────────────────────
+      # Packages all Java sources and submits them to Fortify on Demand.
+      # Results download as SARIF for the GitHub Security tab.
+      #
+      # Fortify SCA local alternative: use fortify/github-action/setup@v1
+      # and then run  sourceanalyzer -b shopease mvn package
+      #               sourceanalyzer -b shopease -scan -format sarif -f results.sarif
+
+      - name: "Run Fortify on Demand SAST scan"
+        uses: fortify/github-action@v1
+        with:
+          sast-scan: true
+        env:
+          FOD_URL:          "https://ams.fortify.com"
+          FOD_TENANT:       ${{ secrets.FORTIFY_TENANT }}
+          FOD_USER:         ${{ secrets.FORTIFY_USER }}
+          FOD_PASSWORD:     ${{ secrets.FORTIFY_TOKEN }}
+          # Map GitHub repo/branch to Fortify application/release
+          FOD_APP_NAME:     "ShopEase-ECommerce"
+          FOD_RELEASE_NAME: ${{ github.ref_name }}
+          # Wait for scan to complete before checking results
+          DO_WAIT:          true
+          DO_EXPORT:        true
+
+      # ── Alternative: Fortify SCA (self-hosted) ────────────────────────────
+      # Uncomment this block if using Fortify SCA instead of FoD:
+      #
+      # - name: "Setup Fortify SCA"
+      #   uses: fortify/github-action/setup@v1
+      #   with:
+      #     version: latest
+      #     license-check: true
+      #   env:
+      #     FORTIFY_LICENSE: ${{ secrets.FORTIFY_LICENSE }}
+      #
+      # - name: "Translate sources (Fortify SCA)"
+      #   run: |
+      #     sourceanalyzer \
+      #       -b shopease \
+      #       -java-version 21 \
+      #       -source 21 \
+      #       -cp "$(mvn -q dependency:build-classpath -DincludeScope=compile -Dmdep.outputFile=/dev/stdout | grep -v '^\[' | tr ':' '\n' | sort -u | tr '\n' ':')" \
+      #       mvn package -DskipTests
+      #
+      # - name: "Scan (Fortify SCA)"
+      #   run: |
+      #     sourceanalyzer \
+      #       -b shopease \
+      #       -scan \
+      #       -format sarif \
+      #       -f fortify-results.sarif \
+      #       -verbose
+      #
+      # - name: "Upload Fortify SARIF to GitHub Security"
+      #   uses: github/codeql-action/upload-sarif@v3
+      #   with:
+      #     sarif_file: fortify-results.sarif
+      #     category: fortify-sca
+
+      # ── Upload Fortify SARIF ─────────────────────────────────────────────
+
+      - name: "Upload Fortify SARIF to GitHub Security tab"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "**/*.sarif"
+          category: fortify-fod
+
+      - name: "Upload Fortify results artifact"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fortify-results
+          path: "**/*.sarif"
+          retention-days: 30
+
+  # ============================================================
+  # Job 4 – Trivy Filesystem Scan (dependencies + secrets)
+  # ============================================================
+  trivy-fs-scan:
+    name: "Trivy – Filesystem Scan (deps + secrets)"
+    runs-on: ubuntu-latest
+    needs: build-and-test
+
+    permissions:
+      contents: read
+      security-events: write   # upload SARIF
+
+    steps:
+      - name: "Checkout source"
+        uses: actions/checkout@v4
+
+      # ── Trivy filesystem scan ─────────────────────────────────────────────
+      # Scans:
+      #   - Maven dependencies (pom.xml + downloaded JARs) for CVEs
+      #   - Source files for hardcoded secrets (API keys, passwords, tokens)
+      #   - IaC files (Dockerfile, docker-compose.yml) for misconfigurations
+      #
+      # Severity filter: CRITICAL,HIGH blocks the build.
+      # MEDIUM,LOW are reported but don't fail.
+
+      - name: "Trivy – scan filesystem for CVEs and secrets"
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "sarif"
+          output: "trivy-fs-results.sarif"
+          severity: "CRITICAL,HIGH,MEDIUM"
+          exit-code: "0"         # don't fail here; gate in next step
+          ignore-unfixed: true   # skip CVEs without an available fix
+          scanners: "vuln,secret,misconfig"
+          trivyignores: ".trivyignore"
+        env:
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db
+
+      - name: "Trivy – CRITICAL/HIGH CVE gate (fails build)"
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "table"
+          severity: "CRITICAL,HIGH"
+          exit-code: "1"         # fail the build on CRITICAL/HIGH
+          ignore-unfixed: true
+          scanners: "vuln,secret"
+
+      - name: "Upload Trivy FS SARIF to GitHub Security"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "trivy-fs-results.sarif"
+          category: trivy-filesystem
+
+      - name: "Upload Trivy FS results artifact"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-fs-results
+          path: trivy-fs-results.sarif
+          retention-days: 30
+
+  # ============================================================
+  # Job 5 – Docker Build + Trivy Container Scan (per service)
+  # ============================================================
+  docker-build-scan:
+    name: "Docker Build + Trivy Container Scan – ${{ matrix.service }}"
+    runs-on: ubuntu-latest
+    needs: [ build-and-test, trivy-fs-scan ]
+
+    strategy:
+      fail-fast: false          # scan all services even if one fails
+      matrix:
+        service:
+          - api-gateway
+          - product-service
+          - order-service
+          - user-service
+          - notification-service
+          - url-shortener-service
+          - search-service
+          - ai-service
+          - payment-service
+          - crawler-service
+
+    permissions:
+      contents: read
+      packages: write           # push to GHCR
+      security-events: write    # upload SARIF
+
+    steps:
+      - name: "Checkout source"
+        uses: actions/checkout@v4
+
+      - name: "Setup Java & Maven cache"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # ── Build JAR for this service ────────────────────────────────────────
+
+      - name: "Build JAR – ${{ matrix.service }}"
+        working-directory: services/${{ matrix.service }}
+        run: |
+          mvn --batch-mode --no-transfer-progress \
+              package -DskipTests \
+              --file pom.xml
+
+      # ── Docker metadata (tags + labels) ──────────────────────────────────
+
+      - name: "Extract Docker metadata"
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.service }}
+          tags: |
+            # Tag with branch name (e.g. main, develop)
+            type=ref,event=branch
+            # Tag with PR number (e.g. pr-42)
+            type=ref,event=pr
+            # Tag with short SHA (e.g. sha-a1b2c3d)
+            type=sha,prefix=sha-,format=short
+            # Tag 'latest' only on main branch
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      # ── Build Docker image (no push yet – scan first) ─────────────────────
+
+      - name: "Set up Docker Buildx"
+        uses: docker/setup-buildx-action@v3
+
+      - name: "Build Docker image – ${{ matrix.service }}"
+        id: docker-build
+        uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          file: Dockerfile
+          push: false           # don't push until Trivy scan passes
+          load: true            # load into local Docker daemon for scanning
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to:   type=gha,scope=${{ matrix.service }},mode=max
+          build-args: |
+            JAVA_VERSION=${{ env.JAVA_VERSION }}
+            BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+            GIT_COMMIT=${{ github.sha }}
+
+      # ── Trivy container scan ──────────────────────────────────────────────
+      # Scans the built Docker image for:
+      #   - OS package CVEs (Alpine apk packages in JRE base image)
+      #   - Java library CVEs (JARs embedded in the image layers)
+      #   - Dockerfile misconfigurations
+
+      - name: "Trivy – scan container image – ${{ matrix.service }}"
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ github.sha }}"
+          format: "sarif"
+          output: "trivy-container-${{ matrix.service }}.sarif"
+          severity: "CRITICAL,HIGH,MEDIUM"
+          exit-code: "0"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+        env:
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db
+
+      - name: "Trivy – CRITICAL/HIGH container CVE gate – ${{ matrix.service }}"
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.service }}:${{ github.sha }}"
+          format: "table"
+          severity: "CRITICAL,HIGH"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+
+      # ── Push to GHCR (only after successful scan) ─────────────────────────
+
+      - name: "Login to GitHub Container Registry"
+        if: success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: "Push image to GHCR – ${{ matrix.service }}"
+        if: success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+        uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          file: Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to:   type=gha,scope=${{ matrix.service }},mode=max
+
+      # ── Upload scan results ────────────────────────────────────────────────
+
+      - name: "Upload Trivy container SARIF – ${{ matrix.service }}"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "trivy-container-${{ matrix.service }}.sarif"
+          category: "trivy-container-${{ matrix.service }}"
+
+      - name: "Upload Trivy container results artifact"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "trivy-container-${{ matrix.service }}"
+          path: "trivy-container-${{ matrix.service }}.sarif"
+          retention-days: 30
+
+  # ============================================================
+  # Job 6 – Final Quality Gate (blocks merge)
+  # ============================================================
+  quality-gate:
+    name: "Quality Gate – All Checks"
+    runs-on: ubuntu-latest
+    needs:
+      - build-and-test
+      - sonarqube-scan
+      - fortify-sast
+      - trivy-fs-scan
+      - docker-build-scan
+    if: always()   # always run so we get a clear pass/fail
+
+    steps:
+      - name: "Evaluate quality gate"
+        run: |
+          echo "=== Quality Gate Results ==="
+          echo "build-and-test:   ${{ needs.build-and-test.result }}"
+          echo "sonarqube-scan:   ${{ needs.sonarqube-scan.result }}"
+          echo "fortify-sast:     ${{ needs.fortify-sast.result }}"
+          echo "trivy-fs-scan:    ${{ needs.trivy-fs-scan.result }}"
+          echo "docker-build-scan: ${{ needs.docker-build-scan.result }}"
+
+          # Collect results — skipped jobs are treated as passing
+          FAILED=false
+          for result in \
+              "${{ needs.build-and-test.result }}" \
+              "${{ needs.sonarqube-scan.result }}" \
+              "${{ needs.fortify-sast.result }}" \
+              "${{ needs.trivy-fs-scan.result }}" \
+              "${{ needs.docker-build-scan.result }}"; do
+            if [ "$result" = "failure" ] || [ "$result" = "cancelled" ]; then
+              FAILED=true
+            fi
+          done
+
+          if [ "$FAILED" = "true" ]; then
+            echo "❌ Quality gate FAILED – one or more required checks did not pass."
+            exit 1
+          else
+            echo "✅ Quality gate PASSED – all checks succeeded."
+          fi
+
+      # ── Slack notification on failure ─────────────────────────────────────
+
+      - name: "Notify Slack on failure"
+        if: failure() && secrets.SLACK_WEBHOOK_URL != ''
+        uses: slackapi/slack-github-action@v2
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "❌ *ShopEase CI Quality Gate Failed*",
+              "attachments": [{
+                "color": "danger",
+                "fields": [
+                  { "title": "Repository", "value": "${{ github.repository }}", "short": true },
+                  { "title": "Branch",     "value": "${{ github.ref_name }}",   "short": true },
+                  { "title": "Commit",     "value": "${{ github.sha }}",        "short": true },
+                  { "title": "Actor",      "value": "${{ github.actor }}",      "short": true },
+                  { "title": "Run URL",    "value": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" }
+                ]
+              }]
+            }

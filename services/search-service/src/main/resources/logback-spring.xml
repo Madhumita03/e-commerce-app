@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  logback-spring.xml – Configures the SLF4J runtime implementation.
+
+  IMPORTANT:
+    Application code uses ONLY the SLF4J API (org.slf4j.Logger / @Slf4j).
+    This file is the ONLY place where logback/logstash/otel classes are referenced.
+
+  Outputs:
+    1. CONSOLE  – coloured plain-text (dev) or ECS JSON (prod)
+    2. FILE     – rolling JSON, 7-day retention
+    3. SPLUNK   – HTTP Event Collector (prod profile)
+    4. OTEL     – OpenTelemetry log bridge (correlates logs with traces)
+                  Sends log records to OTel Collector via the SDK LoggerProvider.
+                  traceId/spanId injected automatically by micrometer-tracing-bridge-otel.
+-->
+<configuration>
+
+  <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+
+  <springProperty scope="context" name="SERVICE_NAME"
+                  source="spring.application.name" defaultValue="ecommerce-service"/>
+  <springProperty scope="context" name="SPLUNK_URL"
+                  source="logging.splunk.url"   defaultValue="http://localhost:8088"/>
+  <springProperty scope="context" name="SPLUNK_TOKEN"
+                  source="logging.splunk.token" defaultValue="00000000-0000-0000-0000-000000000000"/>
+
+  <!-- ── CONSOLE (dev: coloured, prod: ECS JSON) ──────────────────────── -->
+  <springProfile name="!prod">
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+      <encoder>
+        <pattern>%d{HH:mm:ss.SSS} [%thread] %highlight(%-5level) %cyan(%logger{36}) [traceId=%X{traceId:-} spanId=%X{spanId:-}] - %msg%n</pattern>
+      </encoder>
+    </appender>
+  </springProfile>
+
+  <springProfile name="prod">
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+      <encoder class="net.logstash.logback.encoder.LogstashEncoder">
+        <customFields>{"service":"${SERVICE_NAME}"}</customFields>
+        <includeMdcKeyName>traceId</includeMdcKeyName>
+        <includeMdcKeyName>spanId</includeMdcKeyName>
+        <shortenedLoggerNameLength>36</shortenedLoggerNameLength>
+        <throwableConverter class="net.logstash.logback.stacktrace.ShortenedThrowableConverter">
+          <maxDepthPerCause>8</maxDepthPerCause>
+          <rootCauseFirst>true</rootCauseFirst>
+        </throwableConverter>
+      </encoder>
+    </appender>
+  </springProfile>
+
+  <!-- ── ROLLING FILE (all profiles) ─────────────────────────────────── -->
+  <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+    <file>logs/${SERVICE_NAME}.log</file>
+    <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
+      <fileNamePattern>logs/${SERVICE_NAME}.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+      <timeBasedFileNamingAndTriggeringPolicy
+        class="ch.qos.logback.core.rolling.SizeAndTimeBasedFNATP">
+        <maxFileSize>500MB</maxFileSize>
+      </timeBasedFileNamingAndTriggeringPolicy>
+      <maxHistory>7</maxHistory>
+      <totalSizeCap>5GB</totalSizeCap>
+    </rollingPolicy>
+    <encoder class="net.logstash.logback.encoder.LogstashEncoder">
+      <customFields>{"service":"${SERVICE_NAME}"}</customFields>
+      <includeMdcKeyName>traceId</includeMdcKeyName>
+      <includeMdcKeyName>spanId</includeMdcKeyName>
+    </encoder>
+  </appender>
+
+  <!-- ── OPENTELEMETRY LOG BRIDGE (all profiles) ──────────────────────────
+       Forwards SLF4J log records into the OTel SDK LoggerProvider.
+       The SDK batches and exports them via OTLP to the OTel Collector.
+       traceId and spanId are automatically added by micrometer-tracing-bridge-otel,
+       making every log record searchable by its parent trace in Jaeger/Loki.
+  ──────────────────────────────────────────────────────────────────────── -->
+  <appender name="OTEL" class="io.opentelemetry.instrumentation.logback.appender.v1_0.OpenTelemetryAppender">
+    <!-- Capture all log attributes as OTel log record attributes -->
+    <captureExperimentalAttributes>true</captureExperimentalAttributes>
+    <!-- Include logger name, thread, MDC keys as OTel attributes -->
+    <captureLoggerContext>true</captureLoggerContext>
+    <captureMdcAttributes>traceId,spanId,userId,sagaId</captureMdcAttributes>
+  </appender>
+
+  <!-- ── SPLUNK HEC (prod only) ─────────────────────────────────────────── -->
+  <springProfile name="prod">
+    <appender name="SPLUNK" class="com.splunk.logging.HttpEventCollectorLogbackAppender">
+      <url>${SPLUNK_URL}</url>
+      <token>${SPLUNK_TOKEN}</token>
+      <index>ecommerce</index>
+      <source>${SERVICE_NAME}</source>
+      <sourcetype>spring_boot_slf4j_json</sourcetype>
+      <batch_interval>500</batch_interval>
+      <batch_size_count>100</batch_size_count>
+      <filter class="ch.qos.logback.classic.filter.ThresholdFilter"><level>INFO</level></filter>
+      <layout class="net.logstash.logback.layout.LogstashLayout">
+        <customFields>{"service":"${SERVICE_NAME}"}</customFields>
+        <includeMdcKeyName>traceId</includeMdcKeyName>
+        <includeMdcKeyName>spanId</includeMdcKeyName>
+      </layout>
+    </appender>
+  </springProfile>
+
+  <!-- ── Async wrappers (prevent logging from blocking request threads) ── -->
+  <appender name="ASYNC_CONSOLE" class="ch.qos.logback.classic.AsyncAppender">
+    <appender-ref ref="CONSOLE"/>
+    <queueSize>256</queueSize><discardingThreshold>0</discardingThreshold>
+  </appender>
+  <appender name="ASYNC_FILE" class="ch.qos.logback.classic.AsyncAppender">
+    <appender-ref ref="FILE"/>
+    <queueSize>512</queueSize><discardingThreshold>0</discardingThreshold>
+  </appender>
+  <appender name="ASYNC_OTEL" class="ch.qos.logback.classic.AsyncAppender">
+    <appender-ref ref="OTEL"/>
+    <queueSize>512</queueSize><discardingThreshold>0</discardingThreshold>
+  </appender>
+
+  <!-- ── Logger configuration ──────────────────────────────────────────── -->
+  <logger name="org.springframework" level="INFO"/>
+  <logger name="org.hibernate"       level="WARN"/>
+  <logger name="org.apache.kafka"    level="WARN"/>
+  <logger name="io.lettuce"          level="WARN"/>
+  <logger name="io.opentelemetry"    level="INFO"/>
+
+  <springProfile name="!prod">
+    <logger name="com.ecommerce" level="DEBUG"/>
+  </springProfile>
+  <springProfile name="prod">
+    <logger name="com.ecommerce" level="INFO"/>
+  </springProfile>
+
+  <!-- Root logger -->
+  <root level="INFO">
+    <appender-ref ref="ASYNC_CONSOLE"/>
+    <appender-ref ref="ASYNC_FILE"/>
+    <appender-ref ref="ASYNC_OTEL"/>
+    <springProfile name="prod">
+      <appender-ref ref="SPLUNK"/>
+    </springProfile>
+  </root>
+
+</configuration>

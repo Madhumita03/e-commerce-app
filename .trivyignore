@@ -1,0 +1,44 @@
+# .trivyignore
+# ============================================================
+# Trivy vulnerability suppression file.
+# Each line is a CVE or advisory ID to suppress,
+# with an inline comment explaining the acceptance rationale.
+#
+# Format: <CVE-or-GHSA-ID>  [expiry-date]  # reason
+#
+# IMPORTANT: Every suppression MUST have:
+#   1. A ticket/issue reference (e.g., JIRA-1234)
+#   2. An expiry date (review cycle: max 90 days)
+#   3. An acceptance rationale
+#
+# Suppressions without all three fields will be rejected
+# in code review per the security policy.
+# ============================================================
+
+# ──────────────────────────────────────────────────────────────
+# Suppressed: Java ecosystem (Maven)
+# ──────────────────────────────────────────────────────────────
+
+# EXAMPLE (replace with real suppressions when applicable):
+#
+# CVE-2023-44487  exp:2025-09-30  # HTTP/2 rapid reset – mitigated at Nginx/ALB
+#                                  # layer; internal services not exposed directly.
+#                                  # JIRA-1001. Review: 2025-09-30.
+#
+# GHSA-ccgv-vj62-xf9h  exp:2025-09-30  # Spring Security false positive on
+#                                        # OAuth2 scope check in test-only config.
+#                                        # JIRA-1002. Review: 2025-09-30.
+
+# ──────────────────────────────────────────────────────────────
+# Suppressed: OS packages (Alpine base image)
+# ──────────────────────────────────────────────────────────────
+
+# CVE-2023-2975  exp:2025-09-30  # OpenSSL – not reachable in JRE container.
+#                                 # JIRA-1003.
+
+# ──────────────────────────────────────────────────────────────
+# Suppressed: IaC misconfigurations (known/accepted)
+# ──────────────────────────────────────────────────────────────
+
+# DS002  # Dockerfile: USER instruction missing in build stage –
+#        # build stage runs as root; runtime stage uses non-root. Accepted.

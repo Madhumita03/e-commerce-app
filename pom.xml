@@ -1,0 +1,393 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <!--
+    ============================================================
+    ROOT POM – ShopEase E-Commerce Platform
+    Spring Boot 3.5.x | Java 21 | Multi-module Maven project
+    ============================================================
+
+    Key Spring Boot 3.5 features used:
+      • @ServletRegistration / @FilterRegistration (new annotations)
+      • Background bean initialisation (bootstrapExecutor)
+      • @ConditionalOnBooleanProperty
+      • Structured logging (spring.application.group)
+      • SSL bundle metrics
+      • WebClient global config properties
+      • Improved Docker Compose / Testcontainers SSL support
+      • JUnit Jupiter 5.12, Mockito 5.17 (auto-upgraded via BOM)
+
+    Added in v3:
+      • OpenTelemetry – OTLP trace/metric/log export to OTel Collector
+          micrometer-tracing-bridge-otel, opentelemetry-exporter-otlp
+      • Resilience4j – circuit breaker on every inter-service call
+          spring-cloud-starter-circuitbreaker-resilience4j
+      • Saga Orchestrator – full state-machine with DB-persisted saga entity
+      • CQRS – separate command/query handlers + dedicated read-model projections
+      • Splunk HEC – production log shipping via splunk-library-javalogging
+          (com.splunk.logging.HttpEventCollectorLogbackAppender, prod profile only)
+
+    Logging:
+      SLF4J API is the ONLY logging facade used in application code.
+      Logback-classic is the SLF4J implementation chosen at runtime
+      (spring-boot-starter pulls it automatically) – developers never
+      import logback classes directly; all log statements use
+      org.slf4j.Logger / LoggerFactory or Lombok @Slf4j.
+  -->
+
+  <groupId>com.ecommerce</groupId>
+  <artifactId>ecommerce-platform</artifactId>
+  <version>2.0.0-SNAPSHOT</version>
+  <packaging>pom</packaging>
+  <name>ShopEase E-Commerce Platform</name>
+  <description>Production-grade e-commerce – Spring Boot 3.5, SLF4J, JUnit 5, Mockito 5</description>
+
+  <modules>
+    <module>services/api-gateway</module>
+    <module>services/product-service</module>
+    <module>services/order-service</module>
+    <module>services/user-service</module>
+    <module>services/notification-service</module>
+    <module>services/url-shortener-service</module>
+    <module>services/search-service</module>
+    <module>services/ai-service</module>
+    <module>services/payment-service</module>
+    <module>services/crawler-service</module>
+  </modules>
+
+  <!-- ── Spring Boot parent (provides dependency + plugin management) ── -->
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>3.5.0</version>
+    <relativePath/>
+  </parent>
+
+  <properties>
+    <java.version>21</java.version>
+    <maven.compiler.source>21</maven.compiler.source>
+    <maven.compiler.target>21</maven.compiler.target>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+
+    <!-- Spring ecosystem -->
+    <spring-cloud.version>2024.0.1</spring-cloud.version>
+    <spring-ai.version>1.0.0</spring-ai.version>
+
+    <!-- Third-party (spring-boot-parent manages most; override only where needed) -->
+    <bucket4j.version>8.14.0</bucket4j.version>
+    <shardingsphere.version>5.5.1</shardingsphere.version>
+    <jsoup.version>1.18.3</jsoup.version>
+    <springdoc.version>2.8.8</springdoc.version>
+    <mapstruct.version>1.6.3</mapstruct.version>
+    <logstash-logback.version>8.1</logstash-logback.version>
+    <splunk-library-javalogging.version>1.11.8</splunk-library-javalogging.version>
+
+    <!--
+      OpenTelemetry – Spring Boot 3.5 auto-configures micrometer-tracing.
+      We add the OTLP exporter so traces/metrics/logs go to OTel Collector.
+      otel.version matches what Spring Boot 3.5 BOM manages internally.
+    -->
+    <otel.version>1.49.0</otel.version>
+    <resilience4j.version>2.3.0</resilience4j.version>
+
+    <!--
+      JUnit 5 and Mockito versions are managed by spring-boot-parent 3.5
+      (JUnit Jupiter 5.12, Mockito 5.17) – listed here for documentation only.
+    -->
+    <junit-jupiter.version>5.12.2</junit-jupiter.version>
+    <mockito.version>5.17.0</mockito.version>
+
+    <!--
+      JaCoCo coverage thresholds.
+      Override via -Djacoco.minimum.coverage=0.80 for stricter gates.
+      Set -Djacoco.haltOnFailure=true in CI to actually block builds.
+    -->
+    <jacoco.minimum.coverage>0.70</jacoco.minimum.coverage>
+    <jacoco.haltOnFailure>false</jacoco.haltOnFailure>
+
+    <!--
+      SonarQube properties (can also be passed via -D in CI).
+      sonar.token is intentionally NOT set here (never commit tokens).
+    -->
+    <sonar.projectKey>shopease-ecommerce-platform</sonar.projectKey>
+    <sonar.projectName>ShopEase E-Commerce Platform</sonar.projectName>
+    <sonar.java.source>21</sonar.java.source>
+    <sonar.java.target>21</sonar.java.target>
+    <sonar.coverage.jacoco.xmlReportPaths>
+      ${project.basedir}/target/site/jacoco/jacoco.xml
+    </sonar.coverage.jacoco.xmlReportPaths>
+  </properties>
+
+  <!-- ── Dependency Management (BOM imports) ── -->
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.springframework.cloud</groupId>
+        <artifactId>spring-cloud-dependencies</artifactId>
+        <version>${spring-cloud.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.ai</groupId>
+        <artifactId>spring-ai-bom</artifactId>
+        <version>${spring-ai.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>com.bucket4j</groupId>
+        <artifactId>bucket4j-core</artifactId>
+        <version>${bucket4j.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.bucket4j</groupId>
+        <artifactId>bucket4j-redis</artifactId>
+        <version>${bucket4j.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.jsoup</groupId>
+        <artifactId>jsoup</artifactId>
+        <version>${jsoup.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springdoc</groupId>
+        <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+        <version>${springdoc.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.mapstruct</groupId>
+        <artifactId>mapstruct</artifactId>
+        <version>${mapstruct.version}</version>
+      </dependency>
+      <!--
+        logstash-logback-encoder: only used in logback-spring.xml (infrastructure config).
+        Application code must NOT import any logstash/logback classes.
+        All application logging must go through SLF4J API only.
+      -->
+      <dependency>
+        <groupId>net.logstash.logback</groupId>
+        <artifactId>logstash-logback-encoder</artifactId>
+        <version>${logstash-logback.version}</version>
+        <scope>runtime</scope>
+      </dependency>
+
+      <!--
+        Splunk HEC Logback appender: only used in logback-spring.xml (prod profile),
+        via com.splunk.logging.HttpEventCollectorLogbackAppender.
+        Application code must NOT import Splunk classes directly.
+      -->
+      <dependency>
+        <groupId>com.splunk.logging</groupId>
+        <artifactId>splunk-library-javalogging</artifactId>
+        <version>${splunk-library-javalogging.version}</version>
+        <scope>runtime</scope>
+      </dependency>
+
+      <!-- ── OpenTelemetry ──────────────────────────────────────────────── -->
+      <!--
+        Spring Boot 3.5 auto-configures micrometer-tracing.
+        Adding the OTel bridge + OTLP exporter wires traces to OTel Collector.
+        The bridge replaces the Brave/Zipkin default with OTel SDK.
+      -->
+      <dependency>
+        <groupId>io.micrometer</groupId>
+        <artifactId>micrometer-tracing-bridge-otel</artifactId>
+        <!-- version managed by spring-boot-parent BOM -->
+      </dependency>
+      <dependency>
+        <groupId>io.opentelemetry</groupId>
+        <artifactId>opentelemetry-exporter-otlp</artifactId>
+        <version>${otel.version}</version>
+      </dependency>
+      <!-- OTel Log Appender – bridges SLF4J log records into OTel log pipeline -->
+      <dependency>
+        <groupId>io.opentelemetry.instrumentation</groupId>
+        <artifactId>opentelemetry-logback-appender-1.0</artifactId>
+        <version>${otel.version}-alpha</version>
+        <scope>runtime</scope>
+      </dependency>
+
+      <!-- ── Resilience4j ──────────────────────────────────────────────── -->
+      <dependency>
+        <groupId>io.github.resilience4j</groupId>
+        <artifactId>resilience4j-spring-boot3</artifactId>
+        <version>${resilience4j.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.resilience4j</groupId>
+        <artifactId>resilience4j-micrometer</artifactId>
+        <version>${resilience4j.version}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
+  <!-- ── Common dependencies inherited by every module ── -->
+  <dependencies>
+    <!-- Lombok – compile-time code generation (incl. @Slf4j) -->
+    <dependency>
+      <groupId>org.projectlombok</groupId>
+      <artifactId>lombok</artifactId>
+      <optional>true</optional>
+    </dependency>
+
+    <!--
+      SLF4J API – the ONLY logging API used in application code.
+      The runtime implementation (logback-classic) is pulled transitively
+      by spring-boot-starter; we never reference logback directly.
+    -->
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <!-- version managed by spring-boot-parent -->
+    </dependency>
+
+    <!-- Bean validation -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-validation</artifactId>
+    </dependency>
+
+    <!-- ── Test scope ── -->
+    <!-- JUnit 5 (Jupiter) – managed by spring-boot-parent 3.5 → 5.12 -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+      <!--
+        spring-boot-starter-test already bundles:
+          junit-jupiter, mockito-core, mockito-junit-jupiter,
+          assertj-core, spring-test, hamcrest, json-path
+        No need to declare them separately.
+      -->
+    </dependency>
+
+    <!-- Logstash encoder on the test classpath for integration tests -->
+    <dependency>
+      <groupId>net.logstash.logback</groupId>
+      <artifactId>logstash-logback-encoder</artifactId>
+      <scope>runtime</scope>
+    </dependency>
+  </dependencies>
+
+  <!-- ── Build plugins ── -->
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-compiler-plugin</artifactId>
+          <configuration>
+            <source>${java.version}</source>
+            <target>${java.version}</target>
+            <compilerArgs>
+              <arg>--enable-preview</arg>
+            </compilerArgs>
+            <annotationProcessorPaths>
+              <!-- MapStruct annotation processor -->
+              <path>
+                <groupId>org.mapstruct</groupId>
+                <artifactId>mapstruct-processor</artifactId>
+                <version>${mapstruct.version}</version>
+              </path>
+              <!-- Lombok annotation processor (must be before mapstruct) -->
+              <path>
+                <groupId>org.projectlombok</groupId>
+                <artifactId>lombok</artifactId>
+              </path>
+              <path>
+                <groupId>org.projectlombok</groupId>
+                <artifactId>lombok-mapstruct-binding</artifactId>
+                <version>0.2.0</version>
+              </path>
+            </annotationProcessorPaths>
+          </configuration>
+        </plugin>
+
+        <!-- Surefire – run JUnit 5 tests -->
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-surefire-plugin</artifactId>
+          <configuration>
+            <argLine>--enable-preview</argLine>
+            <!-- JUnit 5 platform launcher -->
+            <includes>
+              <include>**/*Test.java</include>
+              <include>**/*Tests.java</include>
+              <include>**/*Spec.java</include>
+            </includes>
+          </configuration>
+        </plugin>
+
+        <!-- JaCoCo – code coverage with aggregate report for SonarQube -->
+        <plugin>
+          <groupId>org.jacoco</groupId>
+          <artifactId>jacoco-maven-plugin</artifactId>
+          <version>0.8.12</version>
+          <executions>
+            <!-- Instrument test execution to collect coverage data -->
+            <execution>
+              <id>prepare-agent</id>
+              <goals><goal>prepare-agent</goal></goals>
+            </execution>
+            <!-- Generate per-module HTML + XML report after tests -->
+            <execution>
+              <id>report</id>
+              <phase>verify</phase>
+              <goals><goal>report</goal></goals>
+            </execution>
+            <!--
+              Enforce minimum coverage threshold.
+              The threshold is set conservatively at 0.70 (70%) to allow
+              the project to improve incrementally.
+              Raise this as coverage improves.
+            -->
+            <execution>
+              <id>check</id>
+              <phase>verify</phase>
+              <goals><goal>check</goal></goals>
+              <configuration>
+                <rules>
+                  <rule>
+                    <element>BUNDLE</element>
+                    <limits>
+                      <limit>
+                        <counter>INSTRUCTION</counter>
+                        <value>COVEREDRATIO</value>
+                        <minimum>${jacoco.minimum.coverage}</minimum>
+                      </limit>
+                    </limits>
+                  </rule>
+                </rules>
+                <!-- Don't fail in CI unless -Djacoco.haltOnFailure=true is set -->
+                <haltOnFailure>${jacoco.haltOnFailure}</haltOnFailure>
+              </configuration>
+            </execution>
+          </executions>
+        </plugin>
+
+        <!--
+          SonarQube Maven Plugin.
+          Run via: mvn sonar:sonar -Dsonar.token=<token>
+          The CI workflow passes all connection properties via -D flags.
+        -->
+        <plugin>
+          <groupId>org.sonarsource.scanner.maven</groupId>
+          <artifactId>sonar-maven-plugin</artifactId>
+          <version>4.0.0.4121</version>
+        </plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+
+  <repositories>
+    <repository>
+      <id>spring-milestones</id>
+      <name>Spring Milestones</name>
+      <url>https://repo.spring.io/milestone</url>
+    </repository>
+  </repositories>
+</project>

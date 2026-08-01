@@ -1,0 +1,75 @@
+server:
+  port: 8090
+spring:
+  application:
+    name: payment-service
+    group: ecommerce-platform
+  threads.virtual.enabled: true
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:localhost}:5432/ecommerce_payments
+    username: ${DB_USER:ecommerce}
+    password: ${DB_PASS:secret}
+  jpa.hibernate.ddl-auto: validate
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      properties.enable.idempotence: true
+    consumer:
+      group-id: payment-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+  security:
+    oauth2.resourceserver.jwt:
+      jwk-set-uri: ${KEYCLOAK_URL:http://localhost:8180}/realms/${KEYCLOAK_REALM:ecommerce}/protocol/openid-connect/certs
+payment.stripe.secret-key: ${STRIPE_SECRET_KEY:sk_test_placeholder}
+eureka:
+  client.service-url.defaultZone: ${EUREKA_URL:http://localhost:8761}/eureka/
+
+management:
+  tracing:
+    enabled: true
+    sampling.probability: 1.0
+  endpoints.web.exposure.include: health, prometheus
+
+otel:
+  sdk.disabled: false
+  exporter.otlp:
+    endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318}
+    timeout: 10000
+
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 60s   # Longer wait for payment gateway recovery
+        permittedNumberOfCallsInHalfOpenState: 2
+        slowCallDurationThreshold: 5s
+        slowCallRateThreshold: 80
+        recordExceptions:
+          - java.io.IOException
+          - java.util.concurrent.TimeoutException
+          - java.lang.RuntimeException
+    instances:
+      stripeGateway:
+        baseConfig: default
+        waitDurationInOpenState: 60s
+      kafkaPublisher:
+        baseConfig: default
+        failureRateThreshold: 70
+
+# ── Splunk HEC (prod profile log shipping) ───────────────────────────────────
+logging:
+  splunk:
+    url: ${SPLUNK_HEC_URL:http://localhost:8088}
+    token: ${SPLUNK_HEC_TOKEN:00000000-0000-0000-0000-000000000000}

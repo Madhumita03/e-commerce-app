@@ -1,0 +1,20 @@
+{
+  "realm": "ecommerce", "enabled": true, "accessTokenLifespan": 900,
+  "roles": { "realm": [
+    {"name":"USER"},{"name":"ADMIN"},{"name":"INVENTORY"},{"name":"VENDOR"}
+  ]},
+  "clients": [
+    {"clientId":"ecommerce-backend","publicClient":false,"serviceAccountsEnabled":true,
+     "directAccessGrantsEnabled":true,"secret":"ecommerce-backend-secret"},
+    {"clientId":"swagger-ui","publicClient":true,"standardFlowEnabled":true,
+     "redirectUris":["http://localhost:*/*"],"webOrigins":["*"]}
+  ],
+  "users": [
+    {"username":"admin","email":"admin@shopease.com","enabled":true,
+     "credentials":[{"type":"password","value":"admin123","temporary":false}],
+     "realmRoles":["ADMIN","USER"]},
+    {"username":"testuser","email":"user@shopease.com","enabled":true,
+     "credentials":[{"type":"password","value":"user123","temporary":false}],
+     "realmRoles":["USER"]}
+  ]
+}

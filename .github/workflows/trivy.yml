@@ -1,0 +1,299 @@
+# ============================================================
+# .github/workflows/trivy.yml
+# Trivy full-surface vulnerability scanning workflow.
+#
+# Separate from ci.yml so it can run on its own schedule
+# without slowing down every PR.
+#
+# Surfaces scanned:
+#   1. Filesystem (Maven deps, secrets, IaC misconfigs)
+#   2. Docker images (OS packages + JAR CVEs) – all 10 services
+#   3. GitHub repo itself (via Trivy repo scan)
+#
+# Results → GitHub Security tab (SARIF) + artifact archive
+# ============================================================
+
+name: "Trivy – Full Vulnerability Scan"
+
+on:
+  schedule:
+    # Daily at 03:00 UTC (after Fortify at 01:00, before business hours)
+    - cron: "0 3 * * *"
+  push:
+    branches: [ "main" ]
+    paths:
+      - "Dockerfile"
+      - "docker-compose.yml"
+      - "**/pom.xml"
+      - "infra/**"
+  workflow_dispatch:
+    inputs:
+      severity:
+        description: "Minimum severity to report"
+        required: false
+        default: "MEDIUM"
+        type: choice
+        options: [ LOW, MEDIUM, HIGH, CRITICAL ]
+      fail-on-severity:
+        description: "Severity level that fails the build"
+        required: false
+        default: "HIGH"
+        type: choice
+        options: [ MEDIUM, HIGH, CRITICAL ]
+
+concurrency:
+  group: trivy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: "21"
+  TRIVY_SEVERITY: ${{ github.event.inputs.severity || 'MEDIUM' }}
+  TRIVY_FAIL_SEVERITY: ${{ github.event.inputs.fail-on-severity || 'HIGH' }}
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}/shopease
+
+jobs:
+  # ============================================================
+  # Surface 1 – Filesystem scan (deps + secrets + IaC)
+  # ============================================================
+  trivy-filesystem:
+    name: "Trivy – Filesystem (deps, secrets, IaC)"
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v4
+
+      # ── Download Maven dependency list for accurate CVE lookup ────────────
+      - name: "Setup Java & Maven"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: "Resolve Maven dependencies (populate ~/.m2)"
+        run: |
+          mvn --batch-mode --no-transfer-progress \
+              dependency:resolve \
+              --file pom.xml \
+              -DincludeScope=runtime
+
+      # ── Scan 1: Vulnerabilities in Maven deps ─────────────────────────────
+
+      - name: "Trivy – Maven dependency CVEs"
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "sarif"
+          output: "trivy-deps.sarif"
+          severity: "${{ env.TRIVY_SEVERITY }},CRITICAL"
+          exit-code: "0"
+          ignore-unfixed: true
+          scanners: "vuln"
+          vuln-type: "library"
+        env:
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db
+
+      # ── Scan 2: Secrets and credentials ──────────────────────────────────
+
+      - name: "Trivy – Secret detection"
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "sarif"
+          output: "trivy-secrets.sarif"
+          scanners: "secret"
+          exit-code: "1"   # always fail on secret detection
+          severity: "LOW,MEDIUM,HIGH,CRITICAL"
+        env:
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db
+
+      # ── Scan 3: IaC misconfigurations ────────────────────────────────────
+
+      - name: "Trivy – IaC misconfiguration scan"
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "config"
+          scan-ref: "."
+          format: "sarif"
+          output: "trivy-misconfig.sarif"
+          severity: "${{ env.TRIVY_SEVERITY }},CRITICAL"
+          exit-code: "0"
+          scanners: "misconfig"
+          skip-dirs: "target,.git"
+        env:
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db
+
+      # ── Upload SARIF results ──────────────────────────────────────────────
+
+      - name: "Upload dependency CVE SARIF"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-deps.sarif
+          category: "trivy-maven-deps"
+
+      - name: "Upload secret detection SARIF"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-secrets.sarif
+          category: "trivy-secrets"
+
+      - name: "Upload IaC misconfiguration SARIF"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-misconfig.sarif
+          category: "trivy-iac"
+
+      - name: "Archive all Trivy FS results"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "trivy-filesystem-${{ github.run_number }}"
+          path: |
+            trivy-deps.sarif
+            trivy-secrets.sarif
+            trivy-misconfig.sarif
+          retention-days: 90
+
+      # ── CVE gate ──────────────────────────────────────────────────────────
+
+      - name: "Trivy – Fail on ${{ env.TRIVY_FAIL_SEVERITY }}+ CVEs"
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "table"
+          severity: "${{ env.TRIVY_FAIL_SEVERITY }},CRITICAL"
+          exit-code: "1"
+          ignore-unfixed: true
+          scanners: "vuln"
+
+  # ============================================================
+  # Surface 2 – Docker container scan (matrix over all services)
+  # ============================================================
+  trivy-container:
+    name: "Trivy Container – ${{ matrix.service }}"
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - api-gateway
+          - product-service
+          - order-service
+          - user-service
+          - notification-service
+          - url-shortener-service
+          - search-service
+          - ai-service
+          - payment-service
+          - crawler-service
+
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v4
+
+      - name: "Setup Java & Maven"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: "Build JAR – ${{ matrix.service }}"
+        working-directory: services/${{ matrix.service }}
+        run: |
+          mvn --batch-mode --no-transfer-progress \
+              package -DskipTests --file pom.xml
+
+      - name: "Set up Docker Buildx"
+        uses: docker/setup-buildx-action@v3
+
+      - name: "Build Docker image (local) – ${{ matrix.service }}"
+        uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          file: Dockerfile
+          push: false
+          load: true
+          tags: "local/${{ matrix.service }}:scan"
+          cache-from: type=gha,scope=${{ matrix.service }}-trivy
+          cache-to: type=gha,scope=${{ matrix.service }}-trivy,mode=max
+
+      # ── Full container scan ────────────────────────────────────────────────
+
+      - name: "Trivy – Container OS + lib CVEs – ${{ matrix.service }}"
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "local/${{ matrix.service }}:scan"
+          format: "sarif"
+          output: "trivy-container-${{ matrix.service }}.sarif"
+          severity: "${{ env.TRIVY_SEVERITY }},CRITICAL"
+          exit-code: "0"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+        env:
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db
+
+      # ── Human-readable table (visible in job logs) ────────────────────────
+
+      - name: "Trivy – Container scan table – ${{ matrix.service }}"
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "local/${{ matrix.service }}:scan"
+          format: "table"
+          severity: "${{ env.TRIVY_FAIL_SEVERITY }},CRITICAL"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+
+      # ── Upload results ────────────────────────────────────────────────────
+
+      - name: "Upload container SARIF – ${{ matrix.service }}"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "trivy-container-${{ matrix.service }}.sarif"
+          category: "trivy-container-${{ matrix.service }}"
+
+      - name: "Archive container scan results – ${{ matrix.service }}"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "trivy-container-${{ matrix.service }}-${{ github.run_number }}"
+          path: "trivy-container-${{ matrix.service }}.sarif"
+          retention-days: 90
+
+  # ============================================================
+  # Summary job
+  # ============================================================
+  trivy-summary:
+    name: "Trivy – Scan Summary"
+    runs-on: ubuntu-latest
+    needs: [ trivy-filesystem, trivy-container ]
+    if: always()
+
+    steps:
+      - name: "Generate security summary"
+        run: |
+          echo "## 🔒 Trivy Security Scan Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Surface | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|---------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Filesystem (deps + secrets + IaC) | ${{ needs.trivy-filesystem.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Container images (all 10 services) | ${{ needs.trivy-container.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Severity threshold (fail):** ${{ env.TRIVY_FAIL_SEVERITY }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Run:** ${{ github.run_number }} @ ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY

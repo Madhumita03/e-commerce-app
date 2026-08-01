@@ -1,0 +1,48 @@
+# .github/actions/setup-java/action.yml
+# ============================================================
+# Reusable composite action: Java 21 + Maven cache setup
+#
+# Used by every workflow step that needs a Maven build.
+# Keeps version pinning in one place.
+# ============================================================
+name: "Setup Java & Maven"
+description: "Configures Java 21 (Temurin) with Maven dependency cache"
+
+inputs:
+  java-version:
+    description: "Java version to install"
+    required: false
+    default: "21"
+  maven-opts:
+    description: "Extra MAVEN_OPTS (e.g. memory flags)"
+    required: false
+    default: "-Xmx2g -XX:+TieredCompilation -XX:TieredStopAtLevel=1"
+
+outputs:
+  cache-hit:
+    description: "Whether the Maven cache was restored from cache"
+    value: ${{ steps.maven-cache.outputs.cache-hit }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: "Install Java ${{ inputs.java-version }} (Temurin)"
+      uses: actions/setup-java@v4
+      with:
+        java-version: ${{ inputs.java-version }}
+        distribution: temurin
+        cache: maven           # built-in Maven cache via setup-java
+
+    - name: "Cache Maven local repository (~/.m2)"
+      id: maven-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.m2/repository
+        # Key includes OS, Java version, and a hash of ALL pom.xml files
+        key: ${{ runner.os }}-java${{ inputs.java-version }}-maven-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          ${{ runner.os }}-java${{ inputs.java-version }}-maven-
+
+    - name: "Set MAVEN_OPTS"
+      shell: bash
+      run: echo "MAVEN_OPTS=${{ inputs.maven-opts }}" >> $GITHUB_ENV

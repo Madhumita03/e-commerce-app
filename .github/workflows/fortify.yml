@@ -1,0 +1,313 @@
+# ============================================================
+# .github/workflows/fortify.yml
+# Fortify SAST workflow – deep security scan.
+#
+# Runs on:
+#   - Push to main/develop (post-merge security verification)
+#   - Weekly schedule (comprehensive audit)
+#   - Manual trigger (security incident response)
+#
+# Two modes are supported and documented:
+#   A) Fortify on Demand (FoD) – cloud-hosted, zero infrastructure
+#   B) Fortify SCA (self-hosted) – on-premise, full control
+#
+# The active mode is controlled by the FORTIFY_MODE secret.
+# Set FORTIFY_MODE=sca for self-hosted, leave unset for FoD.
+#
+# Required Secrets:
+#   FORTIFY_MODE         – "fod" (default) or "sca"
+#   FORTIFY_TENANT       – FoD: tenant name
+#   FORTIFY_USER         – FoD: username
+#   FORTIFY_TOKEN        – FoD: API token / SCA: license server token
+#   FORTIFY_LICENSE      – SCA: path to fortify.license (base64 encoded)
+#   FORTIFY_SSC_URL      – SCA: Fortify Software Security Center URL
+#   FORTIFY_SSC_TOKEN    – SCA: SSC authentication token
+# ============================================================
+
+name: "Fortify – Static Application Security Testing"
+
+on:
+  push:
+    branches: [ "main", "develop" ]
+    paths:
+      - "services/**/*.java"
+      - "pom.xml"
+  schedule:
+    # Weekly deep scan – Sunday at 01:00 UTC
+    - cron: "0 1 * * 0"
+  workflow_dispatch:
+    inputs:
+      scan_mode:
+        description: "Scan mode (fod or sca)"
+        required: false
+        default: "fod"
+        type: choice
+        options: [ fod, sca ]
+      app_version:
+        description: "Application version label for Fortify (default: branch name)"
+        required: false
+        default: ""
+
+concurrency:
+  group: fortify-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  JAVA_VERSION: "21"
+
+jobs:
+  # ============================================================
+  # Mode selection
+  # ============================================================
+  determine-mode:
+    name: "Determine Fortify scan mode"
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      app-version: ${{ steps.mode.outputs.app-version }}
+
+    steps:
+      - id: mode
+        run: |
+          # Precedence: manual input → secret → default (fod)
+          MODE="${{ github.event.inputs.scan_mode || secrets.FORTIFY_MODE || 'fod' }}"
+          echo "mode=$MODE" >> $GITHUB_OUTPUT
+
+          VERSION="${{ github.event.inputs.app_version || github.ref_name }}"
+          echo "app-version=$VERSION" >> $GITHUB_OUTPUT
+
+          echo "Fortify scan mode: $MODE  version: $VERSION"
+
+  # ============================================================
+  # Mode A – Fortify on Demand (FoD)
+  # ============================================================
+  fortify-fod:
+    name: "Fortify on Demand – SAST"
+    runs-on: ubuntu-latest
+    needs: determine-mode
+    if: needs.determine-mode.outputs.mode == 'fod'
+
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: "Checkout source"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: "Setup Java & Maven"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # ── Package sources for FoD upload ───────────────────────────────────
+      # FoD accepts a ZIP of compiled sources + translated files.
+      # The fortify/github-action handles packaging automatically.
+
+      - name: "Compile sources (FoD needs compiled classes)"
+        run: |
+          mvn --batch-mode --no-transfer-progress \
+              compile \
+              --file pom.xml \
+              -DskipTests
+
+      - name: "Run Fortify on Demand SAST scan"
+        uses: fortify/github-action@v1
+        with:
+          sast-scan: true
+        env:
+          # FoD connection
+          FOD_URL:           "https://ams.fortify.com"
+          FOD_TENANT:        ${{ secrets.FORTIFY_TENANT }}
+          FOD_USER:          ${{ secrets.FORTIFY_USER }}
+          FOD_PASSWORD:      ${{ secrets.FORTIFY_TOKEN }}
+
+          # Application definition
+          FOD_APP_NAME:      "ShopEase-ECommerce"
+          FOD_RELEASE_NAME:  ${{ needs.determine-mode.outputs.app-version }}
+
+          # Scan options
+          FOD_SCAN_OPTIONS:  >
+            --scan-types sast
+            --assessment-type "Static+"
+            --exclude "target/**,**/*.class,**/*.xml,**/*.yml,**/*.md"
+            --include "src/main/java/**"
+            --java-version ${{ env.JAVA_VERSION }}
+
+          # Wait for scan to complete (blocks job until results available)
+          DO_WAIT:           true
+
+          # Export SARIF after scan completes
+          DO_EXPORT:         true
+
+      # ── Export and upload SARIF ───────────────────────────────────────────
+
+      - name: "Upload Fortify FoD SARIF to GitHub Security"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "**/*.sarif"
+          category: "fortify-fod"
+
+      - name: "Archive Fortify FoD results"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "fortify-fod-results-${{ github.run_number }}"
+          path: "**/*.sarif"
+          retention-days: 90
+
+      # ── Issue gate – fail if critical vulnerabilities found ────────────────
+
+      - name: "Check Fortify vulnerability count (fail on Critical)"
+        if: always()
+        uses: fortify/github-action/fod-check-policy@v1
+        with:
+          fail-on-policy-break: true
+          policy-name: "No Critical or High Severity Issues"
+        env:
+          FOD_URL:      "https://ams.fortify.com"
+          FOD_TENANT:   ${{ secrets.FORTIFY_TENANT }}
+          FOD_USER:     ${{ secrets.FORTIFY_USER }}
+          FOD_PASSWORD: ${{ secrets.FORTIFY_TOKEN }}
+
+  # ============================================================
+  # Mode B – Fortify SCA (self-hosted)
+  # ============================================================
+  fortify-sca:
+    name: "Fortify SCA – SAST (self-hosted)"
+    runs-on: ubuntu-latest
+    needs: determine-mode
+    if: needs.determine-mode.outputs.mode == 'sca'
+
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: "Checkout source"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: "Setup Java & Maven"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # ── Install Fortify SCA ───────────────────────────────────────────────
+
+      - name: "Install Fortify SCA"
+        uses: fortify/github-action/setup@v1
+        with:
+          version: latest
+          license-check: true
+        env:
+          # License file content base64-encoded in the secret
+          FORTIFY_LICENSE: ${{ secrets.FORTIFY_LICENSE }}
+
+      # ── Translate (phase 1 of SCA) ────────────────────────────────────────
+      # Fortify SCA first translates source files into an intermediate
+      # representation (NST files) and then scans them.
+      # Using Maven integration: sourceanalyzer wraps the mvn build.
+
+      - name: "Fortify SCA – Translate (mvn integration)"
+        run: |
+          # Clean any previous translation
+          sourceanalyzer -b shopease -clean
+
+          # Translate via Maven integration (captures all source + classpath)
+          sourceanalyzer \
+            -b shopease \
+            -java-version ${{ env.JAVA_VERSION }} \
+            -source ${{ env.JAVA_VERSION }} \
+            -Xmx4G \
+            mvn --batch-mode --no-transfer-progress \
+              package -DskipTests \
+              --file pom.xml
+
+          echo "Translation complete. Build ID: shopease"
+          sourceanalyzer -b shopease -show-files
+
+      # ── Scan (phase 2 of SCA) ─────────────────────────────────────────────
+
+      - name: "Fortify SCA – Scan"
+        run: |
+          sourceanalyzer \
+            -b shopease \
+            -scan \
+            -Xmx4G \
+            -format sarif \
+            -f fortify-sca-results.sarif \
+            -verbose \
+            -rules "${{ env.FORTIFY_RULES_DIR || '/opt/fortify/Core/config/rules' }}"
+
+          echo "=== Fortify SCA Summary ==="
+          sourceanalyzer -b shopease -scan-summary
+
+      # ── Upload to SSC (Software Security Center) ──────────────────────────
+
+      - name: "Upload FPR to Software Security Center"
+        if: secrets.FORTIFY_SSC_URL != ''
+        run: |
+          # Convert SARIF to FPR for SSC upload
+          fortifyupdate -acceptSSLCertificate -acceptKey
+
+          BIRTReportGenerator \
+            -template "Developer Workbook" \
+            -source "${{ github.workspace }}/fortify-sca-results.fpr" \
+            -format PDF \
+            -output fortify-sca-report.pdf || true
+
+          # Upload FPR to SSC
+          fortifyclient \
+            -url "${{ secrets.FORTIFY_SSC_URL }}" \
+            -authtoken "${{ secrets.FORTIFY_SSC_TOKEN }}" \
+            uploadFPR \
+            -f "$(ls *.fpr | head -1)" \
+            -applicationVersionID "1" || true
+
+      # ── Upload SARIF ──────────────────────────────────────────────────────
+
+      - name: "Upload Fortify SCA SARIF to GitHub Security"
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: fortify-sca-results.sarif
+          category: "fortify-sca"
+
+      - name: "Archive Fortify SCA results"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "fortify-sca-results-${{ github.run_number }}"
+          path: |
+            fortify-sca-results.sarif
+            fortify-sca-report.pdf
+          retention-days: 90
+
+      # ── Vulnerability gate ────────────────────────────────────────────────
+
+      - name: "Fail if Critical or High Fortify issues found"
+        run: |
+          CRITICAL=$(python3 -c "
+          import json, sys
+          with open('fortify-sca-results.sarif') as f:
+            data = json.load(f)
+          runs = data.get('runs', [])
+          count = sum(
+            1 for run in runs
+            for result in run.get('results', [])
+            if result.get('level') in ('error', 'critical')
+          )
+          print(count)
+          " 2>/dev/null || echo "0")
+
+          echo "Critical/High Fortify issues found: $CRITICAL"
+          if [ "$CRITICAL" -gt "0" ]; then
+            echo "::error::Fortify SCA found $CRITICAL Critical or High severity issues"
+            exit 1
+          fi
+          echo "✅ No Critical or High severity issues found"

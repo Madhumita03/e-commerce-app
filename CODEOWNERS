@@ -1,0 +1,43 @@
+# CODEOWNERS
+# ============================================================
+# Defines who must review changes in each area of the codebase.
+# GitHub automatically requests reviews from these owners when
+# a PR touches matching files.
+#
+# Syntax: <path-pattern>  <GitHub-username-or-team>
+#
+# More specific patterns override less specific ones.
+# ============================================================
+
+# Default: entire repo
+*                               @shopease/platform-leads
+
+# ── Microservices ──────────────────────────────────────────────
+services/api-gateway/           @shopease/backend-team @shopease/security-team
+services/product-service/       @shopease/backend-team @shopease/catalog-team
+services/order-service/         @shopease/backend-team @shopease/orders-team
+services/payment-service/       @shopease/backend-team @shopease/payments-team @shopease/security-team
+services/user-service/          @shopease/backend-team @shopease/security-team
+services/ai-service/            @shopease/ai-team
+services/notification-service/  @shopease/backend-team
+services/search-service/        @shopease/backend-team
+services/crawler-service/       @shopease/backend-team
+services/url-shortener-service/ @shopease/backend-team
+
+# ── Security-sensitive files (always require security review) ──
+.trivyignore                    @shopease/security-team
+sonar-project.properties        @shopease/security-team @shopease/platform-leads
+**/security/**                  @shopease/security-team
+**/config/OpenTelemetryConfig*  @shopease/platform-leads
+
+# ── CI/CD (require DevOps review) ─────────────────────────────
+.github/                        @shopease/devops-team @shopease/platform-leads
+Dockerfile                      @shopease/devops-team @shopease/security-team
+docker-compose.yml              @shopease/devops-team
+
+# ── Infrastructure ─────────────────────────────────────────────
+infra/                          @shopease/devops-team @shopease/security-team
+monitoring/                     @shopease/devops-team
+
+# ── Root pom.xml (dependency changes need security review) ──────
+pom.xml                         @shopease/platform-leads @shopease/security-team

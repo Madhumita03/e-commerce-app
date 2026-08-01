@@ -1,0 +1,199 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: product-service
+    # Spring Boot 3.5: application group for structured logging
+    group: ecommerce-platform
+
+  # ── Structured logging (Spring Boot 3.5 native) ──────────────────────────
+  logging:
+    structured:
+      format:
+        console: ecs       # Elastic Common Schema JSON on prod profile
+    level:
+      root: INFO
+      com.ecommerce: DEBUG
+
+  # ── ShardingSphere – transparent sharding by category_id ────────────────
+  shardingsphere:
+    datasource:
+      names: primary0, primary1, replica0, replica1
+      primary0:
+        type: com.zaxxer.hikari.HikariDataSource
+        driver-class-name: org.postgresql.Driver
+        jdbc-url: jdbc:postgresql://${DB_PRIMARY0_HOST:localhost}:5432/ecommerce_shard0
+        username: ${DB_USER:ecommerce}
+        password: ${DB_PASS:secret}
+        hikari.maximum-pool-size: 20
+      primary1:
+        type: com.zaxxer.hikari.HikariDataSource
+        driver-class-name: org.postgresql.Driver
+        jdbc-url: jdbc:postgresql://${DB_PRIMARY1_HOST:localhost}:5433/ecommerce_shard1
+        username: ${DB_USER:ecommerce}
+        password: ${DB_PASS:secret}
+        hikari.maximum-pool-size: 20
+      replica0:
+        type: com.zaxxer.hikari.HikariDataSource
+        driver-class-name: org.postgresql.Driver
+        jdbc-url: jdbc:postgresql://${DB_REPLICA0_HOST:localhost}:5434/ecommerce_shard0
+        username: ${DB_USER:ecommerce}
+        password: ${DB_PASS:secret}
+        hikari.maximum-pool-size: 10
+      replica1:
+        type: com.zaxxer.hikari.HikariDataSource
+        driver-class-name: org.postgresql.Driver
+        jdbc-url: jdbc:postgresql://${DB_REPLICA1_HOST:localhost}:5435/ecommerce_shard1
+        username: ${DB_USER:ecommerce}
+        password: ${DB_PASS:secret}
+        hikari.maximum-pool-size: 10
+    rules:
+      sharding:
+        tables:
+          products:
+            actual-data-nodes: primary$->{0..1}.products
+            table-strategy:
+              standard:
+                sharding-column: category_id
+                sharding-algorithm-name: product-mod
+        sharding-algorithms:
+          product-mod:
+            type: MOD
+            props.sharding-count: 2
+      readwrite-splitting:
+        data-sources:
+          shard0-rw:
+            write-data-source-name: primary0
+            read-data-source-names: replica0
+            load-balancer-name: round-robin
+          shard1-rw:
+            write-data-source-name: primary1
+            read-data-source-names: replica1
+            load-balancer-name: round-robin
+        load-balancers:
+          round-robin:
+            type: ROUND_ROBIN
+    props:
+      sql-show: false
+
+  jpa:
+    hibernate.ddl-auto: validate
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        default_batch_fetch_size: 100
+
+  data.redis:
+    host: ${REDIS_HOST:localhost}
+    port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+
+  security:
+    oauth2.resourceserver.jwt:
+      jwk-set-uri: ${KEYCLOAK_URL:http://localhost:8180}/realms/${KEYCLOAK_REALM:ecommerce}/protocol/openid-connect/certs
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+eureka:
+  client.service-url.defaultZone: ${EUREKA_URL:http://localhost:8761}/eureka/
+  instance.prefer-ip-address: true
+
+# ── OpenTelemetry ─────────────────────────────────────────────────────────────
+# Spring Boot 3.5 auto-configures Micrometer Tracing; the OTel bridge wires it
+# to the OTLP exporter configured in OpenTelemetryConfig.
+management:
+  tracing:
+    enabled: true
+    sampling.probability: 1.0   # 100% sampling in dev; reduce to 0.1 in prod
+  endpoints.web.exposure.include: health, prometheus, info, caches
+  metrics.export.prometheus.enabled: true
+  otlp:
+    metrics.export:
+      url: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318}/v1/metrics
+      step: 60s
+
+otel:
+  sdk.disabled: false
+  exporter:
+    otlp:
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318}
+      timeout: 10000
+  traces.exporter: otlp
+  metrics.exporter: otlp
+  logs.exporter: otlp
+
+# ── Resilience4j Circuit Breakers ────────────────────────────────────────────
+# Configured here so each service controls its own thresholds.
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        # Sliding window of 10 calls; open when 50% fail
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        failureRateThreshold: 50
+        # Wait 10s before attempting recovery
+        waitDurationInOpenState: 10s
+        permittedNumberOfCallsInHalfOpenState: 3
+        # Slow calls (>2s) count as failures
+        slowCallDurationThreshold: 2s
+        slowCallRateThreshold: 80
+        # Record these exceptions as failures
+        recordExceptions:
+          - java.io.IOException
+          - java.util.concurrent.TimeoutException
+          - org.springframework.dao.DataAccessException
+        # Ignore these exceptions (don't count as failures)
+        ignoreExceptions:
+          - com.ecommerce.product.service.ProductNotFoundException
+          - com.ecommerce.product.service.DuplicateSkuException
+    instances:
+      productRepository:
+        baseConfig: default
+      kafkaPublisher:
+        baseConfig: default
+        failureRateThreshold: 70  # More tolerant for async
+  retry:
+    configs:
+      default:
+        maxAttempts: 3
+        waitDuration: 500ms
+        enableExponentialBackoff: true
+        exponentialBackoffMultiplier: 2
+        retryExceptions:
+          - java.io.IOException
+          - org.springframework.dao.TransientDataAccessException
+    instances:
+      productRepository:
+        baseConfig: default
+  timelimiter:
+    configs:
+      default:
+        timeoutDuration: 3s
+        cancelRunningFuture: true
+    instances:
+      productRepository:
+        baseConfig: default
+
+springdoc:
+  api-docs.path: /v3/api-docs
+  swagger-ui.path: /swagger-ui.html
+
+# ── Splunk HEC (prod profile log shipping) ───────────────────────────────────
+logging:
+  splunk:
+    url: ${SPLUNK_HEC_URL:http://localhost:8088}
+    token: ${SPLUNK_HEC_TOKEN:00000000-0000-0000-0000-000000000000}

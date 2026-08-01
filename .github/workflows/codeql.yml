@@ -1,0 +1,90 @@
+# ============================================================
+# .github/workflows/codeql.yml
+# GitHub CodeQL – secondary SAST layer.
+#
+# CodeQL is GitHub's own static analysis engine.
+# Running it alongside Fortify gives:
+#   - Fortify: commercial, deep data-flow analysis, PCI/HIPAA-grade
+#   - CodeQL:  GitHub-native, free, excellent Java security rules,
+#              tight GitHub Security tab integration
+#
+# Results appear in the Security tab → Code scanning alerts.
+# ============================================================
+
+name: "CodeQL – Secondary SAST"
+
+on:
+  push:
+    branches: [ "main", "develop" ]
+    paths:
+      - "services/**/*.java"
+  pull_request:
+    branches: [ "main", "develop" ]
+  schedule:
+    # Weekly on Saturday at 00:00 UTC
+    - cron: "0 0 * * 6"
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  codeql-analyze:
+    name: "CodeQL – Java Analysis"
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [ java ]
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v4
+
+      - name: "Setup Java"
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: "21"
+
+      # ── Initialize CodeQL ─────────────────────────────────────────────────
+
+      - name: "Initialize CodeQL"
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          # Extended security queries: covers OWASP Top 10, CWE Top 25
+          queries: security-and-quality
+          config: |
+            paths:
+              - services
+            paths-ignore:
+              - '**/target/**'
+              - '**/*Test.java'
+              - '**/*Tests.java'
+            query-filters:
+              - exclude:
+                  id: java/redundant-null-check
+
+      # ── Build for CodeQL (must use the same build as production) ──────────
+
+      - name: "Build (CodeQL autobuild)"
+        uses: github/codeql-action/autobuild@v3
+
+      # ── Analyze ───────────────────────────────────────────────────────────
+
+      - name: "Run CodeQL analysis"
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"
+          upload: true
+          output: codeql-results.sarif
+
+      - name: "Archive CodeQL SARIF"
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: "codeql-results-${{ github.run_number }}"
+          path: codeql-results.sarif
+          retention-days: 90

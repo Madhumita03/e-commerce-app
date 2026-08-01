@@ -1,0 +1,139 @@
+# =============================================================================
+# OpenTelemetry Collector configuration
+# Receives OTLP data (gRPC port 4317, HTTP port 4318) from all Spring Boot services.
+#
+# Pipeline:
+#   Services ──OTLP──► OTel Collector ──► Jaeger    (traces, UI on :16686)
+#                                      ──► Prometheus (metrics, scraped at :9464)
+#                                      ──► Loki      (logs, queried via Grafana)
+#                                      ──► Splunk HEC (logs, mirrored for SIEM/ops)
+#
+# Spring Boot 3.5 + Micrometer Tracing sends spans automatically via
+# micrometer-tracing-bridge-otel + opentelemetry-exporter-otlp.
+#
+# SPLUNK_HEC_URL / SPLUNK_HEC_TOKEN are read from the environment (see
+# docker-compose.yml / .env) via OTel Collector's built-in ${env:VAR} syntax.
+# =============================================================================
+
+receivers:
+  # OTLP receiver – accepts traces, metrics, and logs from services
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317    # Spring Boot services send here
+      http:
+        endpoint: 0.0.0.0:4318    # Alternative HTTP/protobuf endpoint
+
+  # Prometheus scraper – pulls metrics exposed by the collector itself
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: otel-collector
+          scrape_interval: 15s
+          static_configs:
+            - targets: [localhost:8888]
+
+processors:
+  # Batch processor – reduces number of export requests (improves throughput)
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+    send_batch_max_size: 1024
+
+  # Memory limiter – prevents OOM during traffic spikes
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+
+  # Resource processor – adds deployment environment to all telemetry
+  resource:
+    attributes:
+      - key: deployment.environment
+        value: production
+        action: upsert
+      - key: service.namespace
+        value: ecommerce
+        action: upsert
+
+  # Filter processor – drop health-check spans to reduce noise
+  filter/health_checks:
+    spans:
+      exclude:
+        match_type: strict
+        attributes:
+          - key: http.target
+            value: /actuator/health
+
+exporters:
+  # ── Traces ──────────────────────────────────────────────────────────────
+  # Jaeger via OTLP (Jaeger 1.35+ accepts OTLP natively)
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+  # ── Metrics ─────────────────────────────────────────────────────────────
+  # Prometheus exporter – Prometheus scrapes port 9464
+  prometheus:
+    endpoint: 0.0.0.0:9464
+    namespace: ecommerce
+    send_timestamps: true
+    metric_expiration: 180m
+    resource_to_telemetry_conversion:
+      enabled: true     # Converts resource attributes to metric labels
+
+  # ── Logs ─────────────────────────────────────────────────────────────────
+  # Loki – structured log aggregation, queried from Grafana
+  loki:
+    endpoint: http://loki:3100/loki/api/v1/push
+    labels:
+      resource:
+        service.name: "service_name"
+        service.namespace: "namespace"
+        deployment.environment: "env"
+
+  # Splunk HTTP Event Collector – mirrors logs into Splunk for SIEM/ops search.
+  # Endpoint/token are injected via environment variables (see docker-compose.yml).
+  splunk_hec/logs:
+    token: "${env:SPLUNK_HEC_TOKEN}"
+    endpoint: "${env:SPLUNK_HEC_URL}/services/collector"
+    source: "otel-collector"
+    sourcetype: "otel:log"
+    index: "ecommerce"
+    tls:
+      insecure_skip_verify: true
+    max_connections: 100
+    disable_compression: false
+    timeout: 10s
+
+  # Debug exporter – visible in collector logs (disable in prod)
+  debug:
+    verbosity: basic
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 0.0.0.0:1777
+
+service:
+  extensions: [health_check, pprof]
+  pipelines:
+    # Traces pipeline
+    traces:
+      receivers:  [otlp]
+      processors: [memory_limiter, filter/health_checks, resource, batch]
+      exporters:  [otlp/jaeger, debug]
+
+    # Metrics pipeline
+    metrics:
+      receivers:  [otlp, prometheus]
+      processors: [memory_limiter, resource, batch]
+      exporters:  [prometheus]
+
+    # Logs pipeline
+    logs:
+      receivers:  [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters:  [loki, splunk_hec/logs, debug]
